@@ -1806,9 +1806,14 @@ class Settings(private val context: Context) {
      * 车机热点上，CarLife+ 的无线则要求手机与车机在同一网段（手机开热点车机连，或反过来），
      * 两套网络前提不同，共用一个开关会把「CarLink 选了有线」误当成「CarLife 也要有线」。
      * 默认 true 保留 0.8.5 的 USB 有线行为，老用户升级后不会被静默切到无线。
+     *
+     * TS7 定制（r4，2026-12-21）：默认改为 false（无线）。这台车机的 ICCOA/CarLink 走不通
+     * ——SDK 只允许「车机开热点/车机当 P2P GO」，手机端不肯 JOIN，每次都死在 10003；
+     * 而 CarLife 无线的拓扑正好是「车机当 STA 连手机热点」，不需要任何建组。
+     * 所以本机的默认通道改成 CarLife 无线，启动页一进来就是可用的那一档。
      */
     var carlifeWired: Boolean
-        get() = prefs.getBoolean("carlife-wired", true)
+        get() = prefs.getBoolean("carlife-wired", false)
         set(value) = prefs.edit().putBoolean("carlife-wired", value).apply()
 
     // Whether the Native AA handshake opens with a WifiVersionRequest (Type 4), as real head units
