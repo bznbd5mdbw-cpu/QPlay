@@ -164,6 +164,15 @@ object DeviceInfoReport {
         line("bleSelfTest", BleAdvertiseStatus.selfTestNote ?: "-")
         line("bleHint", "发现靠 BLE 广播(0xFCFB)，与 WiFi 无关；leAdvertiser=NULL 或错误码 5 = 芯片硬件限制")
 
+        // 【TS7 适配】P2P 建链的物理前提。10003（无线建链失败）在这些车机上只剩三种本因：
+        // 射频没开 / ROM 没有 Wi-Fi Direct / 上一次的残留组没清干净 —— 这四行直接分开，不用再猜。
+        section("Wi-Fi / P2P")
+        line("wifi", P2pSelfHeal.wifiStateText(app))
+        line("p2pFeature", P2pSelfHeal.p2pFeatureText(app))
+        line("p2pGroup", P2pSelfHeal.groupText())
+        line("wifiHint", "P2P 要求 Wi-Fi 已开 + 车机热点关闭 + 不同时连别的 Wi-Fi（单射频 STA+P2P 并发会瞬败）；"
+                + "本版在无线失败后会自动清残留组")
+
         section("Compatibility verdict")
         line("sdkInit", if (Build.VERSION.SDK_INT >= 23) "ALLOWED (API>=23)"
                 else "ATTEMPTED (API<23: libqatfork.so atfork shim)")
