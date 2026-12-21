@@ -220,6 +220,19 @@ public class IccoaManager {
     private volatile boolean reinitPending = false;
     private volatile String lastPinCode = null;
 
+    /**
+     * 【TS7 适配】锁定的配对码。
+     *
+     * <p>ICCOA 的 6 位码由 SDK 在每次 {@code startAdvertise()} 里<b>立刻</b>重新生成
+     * （{@code UCarConnectProxy.startPeriodicGeneratePinCode()} 用 {@code schedule(task, 0L, 120000L)}，
+     * 首轮延迟为 0），而本类为了让手机弹窗能重新出现，每 {@link #AUTO_REFRESH_INTERVAL_MS} 重播一次。
+     * 两者叠加的结果就是：车机屏上的码每 30 秒变一次，用户还没输完就已经作废，手机端随即验证失败。
+     *
+     * <p>这里记住第一枚码，之后每次 SDK 换码都把它<b>写回</b>（{@link #applyPinnedPinCode()}），
+     * 让屏上的码与 SDK 的校验值同时固定；只有用户点「刷新配对码」时才主动解锁、换一枚新的。
+     */
+    private volatile String pinnedPinCode = null;
+
     /** SDK 是否已经真正调用过 {@code startAdvertise()}（用于 {@link #EARLY_FALLBACK_MS} 自救判定）。 */
     private volatile boolean advertiseAttempted = false;
 
@@ -389,6 +402,14 @@ public class IccoaManager {
      * 的指数退避档位。连接成功、或走通一次重播即复位。
      */
     private int wirelessFailStreak = 0;
+
+    /**
+     * 【TS7 适配 · 无线优先兜底】P2P 连续建组失败后是否已经切过一次「车载热点(AP)」。
+     *
+     * <p>只切一次：两种建链方式在 QPlay 里互斥，来回跳只会让射频更乱。切过去就一直按 AP 跑，
+     * 直到用户自己在设置里改回来。
+     */
+    private boolean apFailoverDone = false;
 
     /** 手机当前是否在放歌（ICCOA 的 MusicInfo）。只用于把 PLAY_PAUSE 翻成 PLAY 或 PAUSE。 */
     private volatile boolean musicPlaying = false;
@@ -1416,6 +1437,40 @@ public class IccoaManager {
     }
 
     /**
+     * 把 {@link #pinnedPinCode} 写回 SDK 的 {@code mPinCode} 并同步链路侧的校验值。
+     *
+     * <p>只用于「重播已经把码换掉」之后把码锁回原值：SDK 的定时器首轮延迟为 0，所以
+     * {@code startAdvertise()} 一返回码就已经变了，这里必须紧接着覆盖回去。
+     * 反射路径与 {@link #stopPinCodeRefreshTimer()} 同一套字段，失败只记日志、不影响配对。
+     */
+    private void applyPinnedPinCode() {
+        if (adapter == null) return;
+        String pin = pinnedPinCode;
+        if (pin == null) return;
+        try {
+            java.lang.reflect.Field proxyField = UCarAdapter.class.getDeclaredField("mConnectProxy");
+            proxyField.setAccessible(true);
+            Object proxy = proxyField.get(adapter);
+            if (proxy == null) return;
+
+            java.lang.reflect.Field pinField = proxy.getClass().getDeclaredField("mPinCode");
+            pinField.setAccessible(true);
+            pinField.set(proxy, pin);
+
+            java.lang.reflect.Field mgrField = proxy.getClass().getDeclaredField("mShareLinkManager");
+            mgrField.setAccessible(true);
+            Object mgr = mgrField.get(proxy);
+            if (mgr != null) {
+                java.lang.reflect.Method update = mgr.getClass().getMethod("updatePinCode", String.class);
+                update.invoke(mgr, pin);
+            }
+            log("★ 配对码已锁定为 " + pin + "（重播不再换码，可以从容输入）");
+        } catch (Throwable t) {
+            log("! 锁定配对码失败（不影响配对）: " + t);
+        }
+    }
+
+    /**
      * 协商自救计时器。
      *
      * <p>手机一旦开始握手（收到任意 {@code onConnectingProgress}），看门狗就不再重播 ——
@@ -2265,6 +2320,9 @@ public class IccoaManager {
                 + " ABI=" + java.util.Arrays.toString(android.os.Build.SUPPORTED_ABIS)
                 + " 机型=" + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
         logNativeLibCheck();
+        // 【TS7 适配】P2P 建链的前置条件自检：Wi-Fi 射频关着时 P2P/热点都建不起来，而 SDK 只会报
+        // 10003（无线建链失败），从报错里看不出「射频根本没开」这一层。这里记录真实状态，关着就尝试打开。
+        P2pSelfHeal.ensureWifiEnabled(appCtx, msg -> log(msg));
         // ★ SDK 日志打捞：SDK 的全部内部日志走 EasyLog（tag=easylog_*），而诊断报表只采
         //   OPENHU。车上没有 adb，这是唯一能把「no focus, drop data」「WfdSinkStopped」
         //   这类判死因的行带回实验室的通道。幂等，重复调用无害。
@@ -2622,6 +2680,8 @@ public class IccoaManager {
             log("刷新失败：SDK 尚未就绪");
             return;
         }
+        // 手动刷新是唯一允许换码的入口：先解锁，重播时 SDK 生成的新码才会被采纳。
+        pinnedPinCode = null;
         if (!reAdvertise()) {
             log("刷新配对码：广播被热点闸拦下 → 不排自动刷新");
             return;
@@ -3345,6 +3405,14 @@ public class IccoaManager {
     private final ICarConnectListener connectListener = new ICarConnectListener() {
         @Override
         public void onPinCode(String pinCode, String carDeviceName) {
+            // 【TS7 适配】码只认第一枚：之后 SDK 每次重播都会重新生成，这里把锁定值写回去，
+            // 界面上的码保持不动 —— 否则用户输入期间码就被换掉了。
+            if (pinnedPinCode == null) {
+                pinnedPinCode = pinCode;
+            } else if (!pinnedPinCode.equals(pinCode)) {
+                applyPinnedPinCode();
+                return;
+            }
             lastPinCode = pinCode;
             // 降噪：SDK 每次重播都下发新配对码（空转期 30 秒一次），「码变了」不是可用的触发条件。
             // 空转期只 5 分钟例报一次；会话期内（重连换码）立即记 —— 那才影响用户输入。
@@ -3479,6 +3547,15 @@ public class IccoaManager {
                     wirelessFailStreak = ReconnectBackoff.streakAfterFailure(wirelessFailStreak, param);
                     boolean wireless = ReconnectBackoff.isWirelessBringupFailure(param);
                     long backoffMs = ReconnectBackoff.nextDelayMs(wireless, wirelessFailStreak);
+                    // 【TS7 适配】连续无线失败还有一个本因：上一次留下的半成品 P2P 组（p2p0 还挂着）
+                    // 会让下一次 createGroup 直接失败 → 10003/10008 死循环。失败 1.2 秒后（等 SDK 把
+                    // 自己的回收动作做完）清一次残留组；组本来就不存在时这里什么都不做，零副作用。
+                    if (wireless) {
+                        main.postDelayed(() -> P2pSelfHeal.clearStaleGroup(appCtx, msg -> log(msg)), 1200L);
+                        // 【TS7 适配 · 无线优先】连续建组失败就把「车载热点(AP)」接上来（仍是无线路线），
+                        // 前置条件（凭据/热点状态）由方法自己判，不满足只写一行可操作的提示。
+                        maybeFailoverToAp();
+                    }
                     if (wireless && backoffMs > RE_ADVERTISE_DELAY_MS) {
                         log("  ↳ 连续无线建链失败 " + wirelessFailStreak
                                 + " 次 → 退避 " + backoffMs + "ms 后重播，等 P2P 组干净回收");
@@ -3969,16 +4046,17 @@ public class IccoaManager {
      * </pre>
      */
     private int castFps() {
-        int fps = 60;
+        // 【TS7 适配】上游默认 60fps（iCAR03，骁龙/64 位平台）。鼎微 TS7 是 1.3GHz 级 32 位
+        // 车机，60fps 的 H.265 解码 + UIBC 触摸回传会直接饿死音频和触摸，所以这里把默认降到 30。
+        // 想回 60 的用户改 mi_auto_lowend 里的 cast_fps（或设置 → 视频 → 投屏帧率）即可，无需重编译。
+        int fps = 30;
         try {
-            fps = appCtx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE).getInt(PREF_CAST_FPS, 60);
+            fps = appCtx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE).getInt(PREF_CAST_FPS, 30);
         } catch (Throwable t) {
-            log("! 读 cast_fps 失败，按 60 处理: " + t);
+            log("! 读 cast_fps 失败，按 30 处理: " + t);
         }
         fps = clamp(fps, 15, 60);
-        // iCAR03（2026-11-16）：默认改为 60（设置 -> 视频里的「投屏帧率」可回 30）。
-        // 低端车机如遇音频饥饿/带宽拥塞，降回 30 可释放解码与带宽余量。
-        log("投屏帧率 = " + fps + "fps（iCAR03 默认 60，设置可调；低端车机建议 30）");
+        log("投屏帧率 = " + fps + "fps（TS7 优化版默认 30，设置可调）");
         return fps;
     }
 
@@ -4031,7 +4109,13 @@ public class IccoaManager {
         int target = castResolutionCap();
         if (screenW <= 0 || screenH <= 0) return;
         int longSide = Math.max(screenW, screenH);
-        if (longSide == target) return;
+        // 【TS7 适配】上游只在「长边恰好等于档位」时跳过，长边小于档位时会**上采样**：
+        // 1024x600 的屏被抬到 2560 长边，手机编码器和车机缩放白烧一份性能，画质还不会变好。
+        // 低端车机一律不做上采样 —— 只降不升。屏幕本来比档位大时才按档位缩。
+        if (longSide <= target) {
+            log("分辨率档 = " + target + "，面板长边 " + longSide + " 已不超过档位 → 保持原生，不做上采样");
+            return;
+        }
         int oldW = screenW, oldH = screenH;
         int newLong = target;
         int newShort = Math.round((float) Math.min(screenW, screenH) * newLong / longSide);
@@ -4081,11 +4165,14 @@ public class IccoaManager {
      * 默认 **开**——iCAR03 实测可用（用户验证）；车机解码吃力可关（仅重启后生效）。
      */
     private boolean castHevc() {
-        boolean hevc = true;
+        // 【TS7 适配】上游默认 HEVC。旧 32 位车机的 H.265 硬解普遍只有 8bit/main 档甚至软解，
+        // 游戏、视频类画面会掉帧；H.264 在本代 SoC 上是硬解，同码率下更稳，故默认关掉 HEVC。
+        // 想用 HEVC 省带宽的用户改 mi_auto_lowend 里的 cast_hevc=true 即可。
+        boolean hevc = false;
         try {
-            hevc = appCtx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE).getBoolean(PREF_CAST_HEVC, true);
+            hevc = appCtx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE).getBoolean(PREF_CAST_HEVC, false);
         } catch (Throwable t) {
-            log("! 读 cast_hevc 失败，按 true 处理: " + t);
+            log("! 读 cast_hevc 失败，按 false 处理: " + t);
         }
         log("投屏视频编码 = " + (hevc ? "H.265/HEVC" : "H.264"));
         return hevc;
@@ -4145,6 +4232,55 @@ public class IccoaManager {
      */
     public boolean isApTransport() {
         return "ap".equals(transportMode());
+    }
+
+    /**
+     * 【TS7 适配 · 无线优先兜底】P2P 连续建组失败 → 自动改走「车机热点(AP)」。
+     *
+     * <p>为什么需要：TS7（SC7731E + 厂商 8.1 ROM）上 BLE 与配对码都是通的，但 SDK 建 Wi-Fi
+     * Direct 组时必然失败（`10003` 卡在 `phase 10`，`phase 20` 从不出现）。AP 模式不需要
+     * Wi-Fi Direct 组网 —— 手机连的是车机自己那个已经开着的热点，仍然是无线，只是换了条腿。
+     *
+     * <p>只在前置条件全部满足时切：当前是 p2p、连续无线失败 ≥3 次、热点名称/密码已填、
+     * 且此刻热点确实开着（否则广播出口会被热点门禁拦下，切了也是白切）。只切一次。
+     */
+    private void maybeFailoverToAp() {
+        if (apFailoverDone) return;
+        if ("ap".equals(transportMode())) return;
+        if (wirelessFailStreak < 3) return;
+
+        final String ssid = ApReusePrefs.ssid(appCtx);
+        final String pwd = ApReusePrefs.password(appCtx);
+        if (!ApReusePrefs.isValidSsid(ssid) || !ApReusePrefs.isValidPassphrase(pwd)) {
+            log("无线优先兜底：P2P 已连续失败 " + wirelessFailStreak + " 次，但车机热点名称/密码还没填"
+                    + " → 去「连接设置 → 车载热点」填一次，本版就会自动改走热点");
+            return;
+        }
+        HotspotState hs;
+        try {
+            hs = CarHotspotStatus.INSTANCE.probe(appCtx);
+        } catch (Throwable t) {
+            hs = HotspotState.UNKNOWN;
+        }
+        if (hs != HotspotState.ENABLED) {
+            log("无线优先兜底：P2P 已连续失败 " + wirelessFailStreak + " 次；热点凭据已填，但车机热点此刻没开"
+                    + "（状态=" + hs + "）→ 打开热点后本版会自动改走 AP");
+            return;
+        }
+
+        apFailoverDone = true;
+        ApReusePrefs.setTransport(appCtx, "ap");
+        log("★ 无线优先兜底：P2P 连续 " + wirelessFailStreak + " 次建组失败 → 改用「车载热点(AP)」重建链路"
+                + "（SSID " + ApReusePrefs.mask(ssid) + "，依然是无线）");
+        main.postDelayed(() -> {
+            try {
+                cancelAutoRefresh();
+                deinitAdapter("P2P→AP 无线兜底");
+                beginFreshLink();
+            } catch (Throwable t) {
+                log("! P2P→AP 兜底重建失败: " + t);
+            }
+        }, 1200L);
     }
 
     private byte[] generateCarId() {
